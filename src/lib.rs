@@ -1826,10 +1826,7 @@ where
                 }
                 return Some((k.clone(), v.clone()));
             } else if let Some(next_ptr) = current.next {
-                if !self
-                    .range
-                    .contains(current.hi.as_ref().unwrap().borrow())
-                {
+                if !self.range.contains(current.hi.as_ref().unwrap().borrow()) {
                     // we have reached the end of our range
                     return None;
                 }
@@ -1899,17 +1896,14 @@ where
         loop {
             let current_back = self.current_back.as_ref().unwrap();
             if self.next_index_from_back >= current_back.leaf().len() {
-                if !self.range.contains(current_back.lo.borrow())
-                    || current_back.lo == K::MIN
-                {
+                if !self.range.contains(current_back.lo.borrow()) || current_back.lo == K::MIN {
                     // finished
                     return None;
                 }
 
-                let next_current_back = self.inner.leaf_for_key(
-                    LeafSearch::Lt(current_back.lo.borrow()),
-                    &mut self.guard,
-                );
+                let next_current_back = self
+                    .inner
+                    .leaf_for_key(LeafSearch::Lt(current_back.lo.borrow()), &mut self.guard);
                 assert!(next_current_back.lo != current_back.lo);
 
                 self.next_index_from_back = next_current_back
@@ -1928,10 +1922,7 @@ where
 
             let current_back = self.current_back.as_ref().unwrap();
             let offset_to_return = current_back.leaf().len() - (1 + self.next_index_from_back);
-            let (k, v) = current_back
-                .leaf()
-                .get_index(offset_to_return)
-                .unwrap();
+            let (k, v) = current_back.leaf().get_index(offset_to_return).unwrap();
 
             self.next_index_from_back += 1;
             let before_start = match self.range.start_bound() {
