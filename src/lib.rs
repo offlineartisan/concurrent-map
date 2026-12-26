@@ -862,19 +862,17 @@ where
             return Some((k.clone(), v.clone()));
         }
 
-        // slow path: fall back to reverse iterator
-        let current = self
-            .inner
-            .leaf_for_key(LeafSearch::Eq(K::MIN.borrow()), &mut guard);
+        // slow path: fall back to reverse iterator; all keys in current_back are > key
+        let next_index_from_back = current_back.leaf().len();
 
         Iter {
             guard,
             inner: &self.inner,
             range: (Bound::Unbounded, Bound::Included(key)),
-            current,
-            current_back,
+            current: None,
+            current_back: Some(current_back),
             next_index: 0,
-            next_index_from_back: 0,
+            next_index_from_back,
             q: std::marker::PhantomData,
         }
         .next_back()
@@ -1371,20 +1369,16 @@ where
     /// assert_eq!(&data, &r);
     /// ```
     pub fn iter(&self) -> Iter<'_, K, V, FANOUT, LOCAL_GC_BUFFER_SIZE> {
-        let mut guard = self.ebr.pin();
-
-        let current = self.inner.leaf_for_key(LeafSearch::Eq(&K::MIN), &mut guard);
-        let current_back = self.inner.leaf_for_key(LeafSearch::Max, &mut guard);
-        let next_index_from_back = 0;
+        let guard = self.ebr.pin();
 
         Iter {
             guard,
             inner: &self.inner,
-            current,
+            current: None,
             range: std::ops::RangeFull,
             next_index: 0,
-            current_back,
-            next_index_from_back,
+            current_back: None,
+            next_index_from_back: 0,
             q: std::marker::PhantomData,
         }
     }
@@ -1440,33 +1434,18 @@ where
         K: Borrow<Q>,
         Q: ?Sized + Ord + PartialEq,
     {
-        let mut guard = self.ebr.pin();
+        if let Bound::Excluded(k) = range.end_bound() {
+            assert!(k != K::MIN.borrow());
+        }
 
-        let kmin = &K::MIN;
-        let min = kmin.borrow();
-        let start = match range.start_bound() {
-            Bound::Unbounded => min,
-            Bound::Included(k) | Bound::Excluded(k) => k,
-        };
-
-        let end = match range.end_bound() {
-            Bound::Unbounded => LeafSearch::Max,
-            Bound::Included(k) => LeafSearch::Eq(k),
-            Bound::Excluded(k) => {
-                assert!(k != K::MIN.borrow());
-                LeafSearch::Lt(k)
-            }
-        };
-
-        let current = self.inner.leaf_for_key(LeafSearch::Eq(start), &mut guard);
-        let current_back = self.inner.leaf_for_key(end, &mut guard);
+        let guard = self.ebr.pin();
 
         Iter {
             guard,
             inner: &self.inner,
             range,
-            current,
-            current_back,
+            current: None,
+            current_back: None,
             next_index: 0,
             next_index_from_back: 0,
             q: std::marker::PhantomData,
@@ -1716,11 +1695,91 @@ pub struct Iter<
     inner: &'a Inner<K, V, FANOUT, LOCAL_GC_BUFFER_SIZE>,
     guard: Guard<'a, Deferred<K, V, FANOUT>, LOCAL_GC_BUFFER_SIZE>,
     range: R,
-    current: NodeView<K, V, FANOUT>,
+    current: Option<NodeView<K, V, FANOUT>>,
     next_index: usize,
-    current_back: NodeView<K, V, FANOUT>,
+    current_back: Option<NodeView<K, V, FANOUT>>,
     next_index_from_back: usize,
     q: std::marker::PhantomData<&'a Q>,
+}
+
+fn leaf_start_index<K, V, Q, const FANOUT: usize>(
+    leaf: &StackMap<K, V, FANOUT>,
+    start: Bound<&Q>,
+) -> usize
+where
+    K: Borrow<Q> + Ord,
+    Q: ?Sized + Ord,
+{
+    let mut lo = 0;
+    let mut hi = leaf.len();
+    match start {
+        Bound::Unbounded => 0,
+        Bound::Included(bound) => {
+            while lo < hi {
+                let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+                let k = leaf.get_index(mid).unwrap().0.borrow();
+                if k < bound {
+                    lo = mid.saturating_add(1);
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        }
+        Bound::Excluded(bound) => {
+            while lo < hi {
+                let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+                let k = leaf.get_index(mid).unwrap().0.borrow();
+                if k <= bound {
+                    lo = mid.saturating_add(1);
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        }
+    }
+}
+
+fn leaf_back_offset<K, V, Q, const FANOUT: usize>(
+    leaf: &StackMap<K, V, FANOUT>,
+    end: Bound<&Q>,
+) -> usize
+where
+    K: Borrow<Q> + Ord,
+    Q: ?Sized + Ord,
+{
+    let len = leaf.len();
+    let mut lo = 0;
+    let mut hi = len;
+    let end_exclusive = match end {
+        Bound::Unbounded => len,
+        Bound::Included(bound) => {
+            while lo < hi {
+                let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+                let k = leaf.get_index(mid).unwrap().0.borrow();
+                if k <= bound {
+                    lo = mid.saturating_add(1);
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        }
+        Bound::Excluded(bound) => {
+            while lo < hi {
+                let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+                let k = leaf.get_index(mid).unwrap().0.borrow();
+                if k < bound {
+                    lo = mid.saturating_add(1);
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        }
+    };
+    len.saturating_sub(end_exclusive)
 }
 
 impl<'a, K, V, const FANOUT: usize, const LOCAL_GC_BUFFER_SIZE: usize, R, Q> Iterator
@@ -1735,19 +1794,41 @@ where
     type Item = (K, V);
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.current.is_none() {
+            let kmin = K::MIN;
+            let start = match self.range.start_bound() {
+                Bound::Unbounded => kmin.borrow(),
+                Bound::Included(k) | Bound::Excluded(k) => k,
+            };
+            let current = self
+                .inner
+                .leaf_for_key(LeafSearch::Eq(start), &mut self.guard);
+            self.next_index = leaf_start_index(current.leaf(), self.range.start_bound());
+            self.current = Some(current);
+        }
+
         loop {
-            if let Some((k, v)) = self.current.leaf().get_index(self.next_index) {
+            let current = self.current.as_ref().unwrap();
+            if let Some((k, v)) = current.leaf().get_index(self.next_index) {
                 // iterate over current cached b+ tree leaf node
                 self.next_index += 1;
+                let past_end = match self.range.end_bound() {
+                    Bound::Unbounded => false,
+                    Bound::Included(end) => k.borrow() > end,
+                    Bound::Excluded(end) => k.borrow() >= end,
+                };
+                if past_end {
+                    return None;
+                }
                 if !self.range.contains(k.borrow()) {
                     // we might hit this on the first iteration
                     continue;
                 }
                 return Some((k.clone(), v.clone()));
-            } else if let Some(next_ptr) = self.current.next {
+            } else if let Some(next_ptr) = current.next {
                 if !self
                     .range
-                    .contains(self.current.hi.as_ref().unwrap().borrow())
+                    .contains(current.hi.as_ref().unwrap().borrow())
                 {
                     // we have reached the end of our range
                     return None;
@@ -1760,11 +1841,11 @@ where
                     self.next_index = next_current
                         .leaf()
                         .iter()
-                        .position(|(k, _v)| k >= self.current.hi.as_ref().unwrap())
+                        .position(|(k, _v)| k >= current.hi.as_ref().unwrap())
                         .unwrap_or(0);
 
-                    self.current = next_current;
-                } else if let Some(ref hi) = self.current.hi {
+                    self.current = Some(next_current);
+                } else if let Some(ref hi) = current.hi {
                     // we have to take the slow path by traversing the
                     // map due to a concurrent merge that deleted the
                     // right sibling. we are protected from a use after
@@ -1781,7 +1862,7 @@ where
                         .iter()
                         .position(|(k, _v)| k >= hi)
                         .unwrap_or(0);
-                    self.current = next_current;
+                    self.current = Some(next_current);
                 } else {
                     panic!("somehow hit a node that has a next but not a hi key");
                 }
@@ -1803,43 +1884,64 @@ where
     Q: ?Sized + PartialEq + Ord,
 {
     fn next_back(&mut self) -> Option<Self::Item> {
+        if self.current_back.is_none() {
+            let end = match self.range.end_bound() {
+                Bound::Unbounded => LeafSearch::Max,
+                Bound::Included(k) => LeafSearch::Eq(k),
+                Bound::Excluded(k) => LeafSearch::Lt(k),
+            };
+            let current_back = self.inner.leaf_for_key(end, &mut self.guard);
+            self.next_index_from_back =
+                leaf_back_offset(current_back.leaf(), self.range.end_bound());
+            self.current_back = Some(current_back);
+        }
+
         loop {
-            if self.next_index_from_back >= self.current_back.leaf().len() {
-                if !self.range.contains(self.current_back.lo.borrow())
-                    || self.current_back.lo == K::MIN
+            let current_back = self.current_back.as_ref().unwrap();
+            if self.next_index_from_back >= current_back.leaf().len() {
+                if !self.range.contains(current_back.lo.borrow())
+                    || current_back.lo == K::MIN
                 {
                     // finished
                     return None;
                 }
 
                 let next_current_back = self.inner.leaf_for_key(
-                    LeafSearch::Lt(self.current_back.lo.borrow()),
+                    LeafSearch::Lt(current_back.lo.borrow()),
                     &mut self.guard,
                 );
-                assert!(next_current_back.lo != self.current_back.lo);
+                assert!(next_current_back.lo != current_back.lo);
 
                 self.next_index_from_back = next_current_back
                     .leaf()
                     .iter()
                     .rev()
-                    .position(|(k, _v)| k < &self.current_back.lo)
+                    .position(|(k, _v)| k < &current_back.lo)
                     .unwrap_or(0);
 
-                self.current_back = next_current_back;
+                self.current_back = Some(next_current_back);
 
-                if self.current_back.leaf().is_empty() {
+                if self.current_back.as_ref().unwrap().leaf().is_empty() {
                     continue;
                 }
             }
 
-            let offset_to_return = self.current_back.leaf().len() - (1 + self.next_index_from_back);
-            let (k, v) = self
-                .current_back
+            let current_back = self.current_back.as_ref().unwrap();
+            let offset_to_return = current_back.leaf().len() - (1 + self.next_index_from_back);
+            let (k, v) = current_back
                 .leaf()
                 .get_index(offset_to_return)
                 .unwrap();
 
             self.next_index_from_back += 1;
+            let before_start = match self.range.start_bound() {
+                Bound::Unbounded => false,
+                Bound::Included(start) => k.borrow() < start,
+                Bound::Excluded(start) => k.borrow() <= start,
+            };
+            if before_start {
+                return None;
+            }
             if !self.range.contains(k.borrow()) {
                 continue;
             } else {
@@ -2722,4 +2824,82 @@ fn timing_map() {
         (n * 1_000_000) / u64::try_from(gets_elapsed.as_micros().max(1)).unwrap_or(u64::MAX),
         gets_elapsed
     );
+}
+
+#[test]
+fn range_and_neighbor_bounds() {
+    use std::collections::BTreeMap;
+
+    let map: ConcurrentMap<usize, usize, 8> = ConcurrentMap::default();
+    let mut oracle: BTreeMap<usize, usize> = BTreeMap::new();
+
+    assert_eq!(map.first(), None);
+    assert_eq!(map.last(), None);
+    assert_eq!(map.get_gt(&0), None);
+    assert_eq!(map.get_gte(&0), None);
+    assert_eq!(map.get_lt(&1), None);
+    assert_eq!(map.get_lte(&1), None);
+
+    // Insert even keys in 2..=120 to span many leaves with gaps at odd keys and at 0..2.
+    for i in 1..=60 {
+        let k = i * 2;
+        map.insert(k, k + 1);
+        oracle.insert(k, k + 1);
+    }
+
+    assert_eq!(map.first(), Some((2, 3)));
+    assert_eq!(map.last(), Some((120, 121)));
+
+    for q in 0..=125 {
+        let expected_gt = oracle
+            .range((Bound::Excluded(q), Bound::Unbounded))
+            .next()
+            .map(|(&k, &v)| (k, v));
+        let expected_gte = oracle
+            .range((Bound::Included(q), Bound::Unbounded))
+            .next()
+            .map(|(&k, &v)| (k, v));
+        let expected_lt = oracle
+            .range((Bound::Unbounded, Bound::Excluded(q)))
+            .next_back()
+            .map(|(&k, &v)| (k, v));
+        let expected_lte = oracle
+            .range((Bound::Unbounded, Bound::Included(q)))
+            .next_back()
+            .map(|(&k, &v)| (k, v));
+
+        assert_eq!(map.get_gt(&q), expected_gt, "get_gt({q})");
+        assert_eq!(map.get_gte(&q), expected_gte, "get_gte({q})");
+        assert_eq!(map.get_lt(&q), expected_lt, "get_lt({q})");
+        assert_eq!(map.get_lte(&q), expected_lte, "get_lte({q})");
+    }
+
+    for start in [0_usize, 2, 3, 18, 19, 60, 119, 120, 125] {
+        for end in [1_usize, 2, 3, 18, 19, 60, 119, 120, 125] {
+            for (s, e) in [
+                (Bound::Included(start), Bound::Included(end)),
+                (Bound::Included(start), Bound::Excluded(end)),
+                (Bound::Excluded(start), Bound::Included(end)),
+                (Bound::Excluded(start), Bound::Excluded(end)),
+            ] {
+                let expected: Vec<(usize, usize)> = oracle
+                    .iter()
+                    .filter(|(k, _)| std::ops::RangeBounds::contains(&(s, e), k))
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
+                let fwd: Vec<(usize, usize)> = map.range((s, e)).collect();
+                let mut rev: Vec<(usize, usize)> = map.range((s, e)).rev().collect();
+                rev.reverse();
+                assert_eq!(fwd, expected, "fwd range ({s:?}, {e:?})");
+                assert_eq!(rev, expected, "rev range ({s:?}, {e:?})");
+            }
+        }
+    }
+}
+
+#[test]
+#[should_panic]
+fn range_excluded_min_panics_eagerly() {
+    let map: ConcurrentMap<usize, usize> = ConcurrentMap::default();
+    let _iter = map.range((Bound::Unbounded, Bound::Excluded(usize::MIN)));
 }
